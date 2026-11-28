@@ -1,0 +1,101 @@
+name: Build XStreaming iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios]
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned IPA
+    # 关键：必须是 macOS runner。public 仓库免费，private 仓库按 10 倍分钟数计费
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout ios branch
+        uses: actions/checkout@v4
+        with:
+          ref: ios
+          fetch-depth: 1
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Enable Corepack (Yarn 4)
+        run: |
+          corepack enable
+          node -v
+          yarn --version
+
+      - name: Cache Yarn
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.yarn/berry/cache
+            node_modules
+          key: yarn-${{ hashFiles('yarn.lock') }}
+          restore-keys: yarn-
+
+      - name: Install JS dependencies
+        # 仓库声明 packageManager: yarn@4.2.2，CI 下 yarn 默认 immutable，锁文件不一致时回退
+        run: yarn install --immutable || yarn install
+
+      - name: Build JS bundle into ios/bundle
+        # 这一步不能省：.gitignore 忽略了 *.jsbundle，仓库里没有 main.jsbundle
+        run: yarn bundle:ios
+
+      - name: Verify bundle
+        run: ls -lh ios/bundle/main.jsbundle
+
+      - name: Install CocoaPods
+        # 不要用 bundler：Gemfile 写死 ruby "3.4.0.dev"，runner 上必然报版本不匹配
+        run: |
+          sudo gem install cocoapods --no-document
+          pod --version
+          cd ios && pod install
+
+      - name: Show Xcode version and schemes
+        run: |
+          xcodebuild -version
+          cd ios && xcodebuild -workspace XStreaming.xcworkspace -list
+
+      - name: Archive without code signing
+        run: |
+          set -o pipefail
+          cd ios
+          xcodebuild \
+            -workspace XStreaming.xcworkspace \
+            -scheme XStreaming \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/XStreaming.xcarchive" \
+            clean archive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build.log | tail -n 80
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find ios/build/XStreaming.xcarchive/Products/Applications -maxdepth 1 -name "*.app" -type d | head -n1)
+          echo "APP_PATH=$APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload XStreaming-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          # 确保是"裸包"：没有 _CodeSignature，TrollStore 会自己用 ldid 伪签名
+          rm -rf "Payload/$(basename "$APP_PATH")/_CodeSignature"
+          zip -qry XStreaming-unsigned.ipa Payload
+          ls -lh XStreaming-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: XStreaming-unsigned-ipa
+          path: XStreaming-unsigned.ipa
+          retention-days: 30
